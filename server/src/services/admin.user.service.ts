@@ -1,0 +1,750 @@
+import prisma from '../utils/prisma';
+import { hash } from 'bcrypt';
+import { UserRole, UserStatus, ComplaintStatus, Prisma } from '@prisma/client';
+
+// Query interfaces
+export interface GetUsersQuery {
+    page?: number;
+    limit?: number;
+    search?: string;
+    status?: UserStatus;
+    role?: UserRole;
+    sortBy?: string;
+    sortOrder?: 'asc' | 'desc';
+    cityCorporationCode?: string;
+    ward?: string;
+    thanaId?: number;
+}
+
+// Response interfaces
+export interface UserStatistics {
+    totalComplaints: number;
+    resolvedComplaints: number;
+    unresolvedComplaints: number;
+    pendingComplaints: number;
+    inProgressComplaints: number;
+}
+
+export interface UserWithStats {
+    id: number;
+    email: string | null;
+    phone: string;
+    firstName: string;
+    lastName: string;
+    avatar: string | null;
+    ward: string | null;
+    zone: string | null;
+    address: string | null;
+    role: UserRole;
+    status: UserStatus;
+    emailVerified: boolean;
+    phoneVerified: boolean;
+    createdAt: Date;
+    updatedAt: Date;
+    lastLoginAt: Date | null;
+    cityCorporationCode: string | null;
+    cityCorporation: any | null;
+    thanaId: number | null;
+    thana: any | null;
+    statistics: UserStatistics;
+}
+
+export interface GetUsersResponse {
+    users: UserWithStats[];
+    pagination: {
+        page: number;
+        limit: number;
+        total: number;
+        totalPages: number;
+    };
+}
+
+export interface ComplaintSummary {
+    id: number;
+    title: string;
+    status: ComplaintStatus;
+    priority: number;
+    createdAt: Date;
+    updatedAt: Date;
+}
+
+export interface GetUserResponse {
+    user: UserWithStats;
+    recentComplaints: ComplaintSummary[];
+}
+
+export interface UserStatisticsResponse {
+    totalCitizens: number;
+    totalComplaints: number;
+    resolvedComplaints: number;
+    unresolvedComplaints: number;
+    successRate: number;
+    activeUsers: number;
+    newUsersThisMonth: number;
+    statusBreakdown: {
+        active: number;
+        inactive: number;
+        suspended: number;
+        pending: number;
+    };
+}
+
+export interface CreateUserDto {
+    firstName: string;
+    lastName: string;
+    phone: string;
+    email?: string;
+    password: string;
+    cityCorporationCode?: string;
+    thanaId?: number;
+    ward?: string;
+    zone?: string;
+    role?: UserRole;
+}
+
+export interface UpdateUserDto {
+    firstName?: string;
+    lastName?: string;
+    email?: string;
+    phone?: string;
+    cityCorporationCode?: string;
+    thanaId?: number;
+    ward?: string;
+    zone?: string;
+    role?: UserRole;
+    status?: UserStatus;
+    password?: string;
+}
+
+export interface UpdateStatusDto {
+    status: UserStatus;
+    reason?: string;
+}
+
+export class AdminUserService {
+    // Get users with filters and pagination
+    async getUsers(query: GetUsersQuery): Promise<GetUsersResponse> {
+        const page = query.page || 1;
+        const limit = query.limit || 20;
+        const skip = (page - 1) * limit;
+        const sortBy = query.sortBy || 'createdAt';
+        const sortOrder = query.sortOrder || 'asc'; // Changed to 'asc' to show oldest users first
+
+        // Build where clause
+        const where: Prisma.UserWhereInput = {};
+
+        // Apply search filter
+        if (query.search) {
+            where.OR = this.buildSearchQuery(query.search);
+        }
+
+        // Apply status filter
+        if (query.status) {
+            where.status = query.status;
+        }
+
+        // Apply role filter
+        if (query.role) {
+            where.role = query.role;
+        }
+
+        // Apply city corporation filter
+        if (query.cityCorporationCode) {
+            where.cityCorporationCode = query.cityCorporationCode;
+        }
+
+        // Apply ward filter
+        if (query.ward) {
+            where.ward = query.ward;
+        }
+
+        // Apply thana filter
+        if (query.thanaId) {
+            where.thanaId = query.thanaId;
+        }
+
+        // Get total count
+        const total = await prisma.user.count({ where });
+
+        // Get users with pagination
+        const users = await prisma.user.findMany({
+            where,
+            skip,
+            take: limit,
+            orderBy: {
+                [sortBy]: sortOrder,
+            },
+            select: {
+                id: true,
+                email: true,
+                phone: true,
+                firstName: true,
+                lastName: true,
+                avatar: true,
+                ward: true,
+                zone: true,
+                address: true,
+                role: true,
+                status: true,
+                emailVerified: true,
+                phoneVerified: true,
+                createdAt: true,
+                updatedAt: true,
+                lastLoginAt: true,
+                cityCorporationCode: true,
+                cityCorporation: {
+                    select: {
+                        code: true,
+                        name: true,
+                        minWard: true,
+                        maxWard: true,
+                    },
+                },
+                thanaId: true,
+                thana: {
+                    select: {
+                        id: true,
+                        name: true,
+                    },
+                },
+                _count: {
+                    select: {
+                        complaints: true,
+                    },
+                },
+            },
+        });
+
+        // Get all user IDs for batch statistics query
+        const userIds = users.map(u => u.id);
+
+        // Batch query for all complaint statistics at once
+        const complaintStats = await prisma.complaint.groupBy({
+            by: ['userId', 'status'],
+            where: {
+                userId: { in: userIds },
+            },
+            _count: {
+                id: true,
+            },
+        });
+
+        // Build statistics map for quick lookup
+        const statsMap = new Map<number, UserStatistics>();
+
+        // Initialize stats for all users
+        userIds.forEach(userId => {
+            statsMap.set(userId, {
+                totalComplaints: 0,
+                resolvedComplaints: 0,
+                unresolvedComplaints: 0,
+                pendingComplaints: 0,
+                inProgressComplaints: 0,
+            });
+        });
+
+        // Populate stats from grouped data
+        complaintStats.forEach(stat => {
+            // Skip if userId is null (shouldn't happen but TypeScript requires the check)
+            if (!stat.userId) return;
+
+            const userStat = statsMap.get(stat.userId);
+            if (!userStat) return; // Skip if user not in our list
+
+            const count = stat._count.id;
+
+            userStat.totalComplaints += count;
+
+            if (stat.status === ComplaintStatus.RESOLVED) {
+                userStat.resolvedComplaints += count;
+            } else if (stat.status === ComplaintStatus.PENDING) {
+                userStat.pendingComplaints += count;
+                userStat.unresolvedComplaints += count;
+            } else if (stat.status === ComplaintStatus.IN_PROGRESS) {
+                userStat.inProgressComplaints += count;
+                userStat.unresolvedComplaints += count;
+            }
+        });
+
+        // Map users with their statistics
+        const usersWithStats: UserWithStats[] = users.map(user => ({
+            ...user,
+            statistics: statsMap.get(user.id)!,
+        }));
+
+        return {
+            users: usersWithStats,
+            pagination: {
+                page,
+                limit,
+                total,
+                totalPages: Math.ceil(total / limit),
+            },
+        };
+    }
+
+    // Get single user with details
+    async getUserById(userId: number): Promise<GetUserResponse> {
+        const user = await prisma.user.findUnique({
+            where: { id: userId },
+            select: {
+                id: true,
+                email: true,
+                phone: true,
+                firstName: true,
+                lastName: true,
+                avatar: true,
+                ward: true,
+                zone: true,
+                address: true,
+                role: true,
+                status: true,
+                emailVerified: true,
+                phoneVerified: true,
+                createdAt: true,
+                updatedAt: true,
+                lastLoginAt: true,
+                cityCorporationCode: true,
+                cityCorporation: {
+                    select: {
+                        code: true,
+                        name: true,
+                        minWard: true,
+                        maxWard: true,
+                    },
+                },
+                thanaId: true,
+                thana: {
+                    select: {
+                        id: true,
+                        name: true,
+                    },
+                },
+            },
+        });
+
+        if (!user) {
+            throw new Error('User not found');
+        }
+
+        // Get user statistics
+        const statistics = await this.calculateUserStats(userId);
+
+        // Get recent complaints
+        const recentComplaints = await prisma.complaint.findMany({
+            where: { userId },
+            take: 5,
+            orderBy: { createdAt: 'desc' },
+            select: {
+                id: true,
+                title: true,
+                status: true,
+                priority: true,
+                createdAt: true,
+                updatedAt: true,
+            },
+        });
+
+        return {
+            user: {
+                ...user,
+                statistics,
+            },
+            recentComplaints,
+        };
+    }
+
+    // Get aggregate statistics
+    async getUserStatistics(cityCorporationCode?: string): Promise<UserStatisticsResponse> {
+        // Build base where clause for city corporation filter
+        const userWhere: Prisma.UserWhereInput = cityCorporationCode
+            ? { cityCorporationCode }
+            : {};
+
+        // Total citizens
+        const totalCitizens = await prisma.user.count({
+            where: {
+                ...userWhere,
+                role: UserRole.CUSTOMER,
+            },
+        });
+
+        // For complaints, we need to filter by user's city corporation
+        const complaintWhere: Prisma.ComplaintWhereInput = cityCorporationCode
+            ? { user: { cityCorporationCode } }
+            : {};
+
+        // Total complaints
+        const totalComplaints = await prisma.complaint.count({
+            where: complaintWhere,
+        });
+
+        // Resolved complaints
+        const resolvedComplaints = await prisma.complaint.count({
+            where: {
+                ...complaintWhere,
+                status: ComplaintStatus.RESOLVED,
+            },
+        });
+
+        // Unresolved complaints
+        const unresolvedComplaints = totalComplaints - resolvedComplaints;
+
+        // Success rate
+        const successRate = totalComplaints > 0
+            ? Math.round((resolvedComplaints / totalComplaints) * 100)
+            : 0;
+
+        // Active users (logged in last 30 days)
+        const thirtyDaysAgo = new Date();
+        thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
+
+        const activeUsers = await prisma.user.count({
+            where: {
+                ...userWhere,
+                lastLoginAt: {
+                    gte: thirtyDaysAgo,
+                },
+            },
+        });
+
+        // New users this month
+        const startOfMonth = new Date();
+        startOfMonth.setDate(1);
+        startOfMonth.setHours(0, 0, 0, 0);
+
+        const newUsersThisMonth = await prisma.user.count({
+            where: {
+                ...userWhere,
+                createdAt: {
+                    gte: startOfMonth,
+                },
+            },
+        });
+
+        // Status breakdown
+        const statusBreakdown = {
+            active: await prisma.user.count({ where: { ...userWhere, status: UserStatus.ACTIVE } }),
+            inactive: await prisma.user.count({ where: { ...userWhere, status: UserStatus.INACTIVE } }),
+            suspended: await prisma.user.count({ where: { ...userWhere, status: UserStatus.SUSPENDED } }),
+            pending: await prisma.user.count({ where: { ...userWhere, status: UserStatus.PENDING } }),
+        };
+
+        return {
+            totalCitizens,
+            totalComplaints,
+            resolvedComplaints,
+            unresolvedComplaints,
+            successRate,
+            activeUsers,
+            newUsersThisMonth,
+            statusBreakdown,
+        };
+    }
+
+    // Create new user
+    async createUser(data: CreateUserDto): Promise<UserWithStats> {
+        // Check if user exists by phone
+        const existingUserByPhone = await prisma.user.findUnique({
+            where: { phone: data.phone },
+        });
+
+        if (existingUserByPhone) {
+            throw new Error('User already exists with this phone number');
+        }
+
+        // Check if user exists by email (if provided)
+        if (data.email) {
+            const existingUserByEmail = await prisma.user.findUnique({
+                where: { email: data.email },
+            });
+
+            if (existingUserByEmail) {
+                throw new Error('User already exists with this email');
+            }
+        }
+
+        // Hash password
+        const hashedPassword = await hash(data.password, 12);
+
+        // Create user
+        const user = await prisma.user.create({
+            data: {
+                email: data.email,
+                phone: data.phone,
+                passwordHash: hashedPassword,
+                firstName: data.firstName,
+                lastName: data.lastName,
+                cityCorporationCode: data.cityCorporationCode,
+                thanaId: data.thanaId,
+                ward: data.ward,
+                zone: data.zone,
+                role: data.role || UserRole.CUSTOMER,
+                status: UserStatus.ACTIVE,
+                emailVerified: false,
+                phoneVerified: false,
+            },
+            select: {
+                id: true,
+                email: true,
+                phone: true,
+                firstName: true,
+                lastName: true,
+                avatar: true,
+                ward: true,
+                zone: true,
+                address: true,
+                role: true,
+                status: true,
+                emailVerified: true,
+                phoneVerified: true,
+                createdAt: true,
+                updatedAt: true,
+                lastLoginAt: true,
+                cityCorporationCode: true,
+                cityCorporation: {
+                    select: {
+                        code: true,
+                        name: true,
+                        minWard: true,
+                        maxWard: true,
+                    },
+                },
+                thanaId: true,
+                thana: {
+                    select: {
+                        id: true,
+                        name: true,
+                    },
+                },
+            },
+        });
+
+        // Get statistics
+        const statistics = await this.calculateUserStats(user.id);
+
+        return {
+            ...user,
+            statistics,
+        };
+    }
+
+    // Update user information
+    async updateUser(userId: number, data: UpdateUserDto): Promise<UserWithStats> {
+        // Check if user exists
+        const existingUser = await prisma.user.findUnique({
+            where: { id: userId },
+        });
+
+        if (!existingUser) {
+            throw new Error('User not found');
+        }
+
+        // Check for duplicate phone (if changing)
+        if (data.phone && data.phone !== existingUser.phone) {
+            const duplicatePhone = await prisma.user.findUnique({
+                where: { phone: data.phone },
+            });
+
+            if (duplicatePhone) {
+                throw new Error('Phone number already in use');
+            }
+        }
+
+        // Check for duplicate email (if changing)
+        if (data.email && data.email !== existingUser.email) {
+            const duplicateEmail = await prisma.user.findUnique({
+                where: { email: data.email },
+            });
+
+            if (duplicateEmail) {
+                throw new Error('Email already in use');
+            }
+        }
+
+        // Hash password if provided
+        let hashedPassword: string | undefined;
+        if (data.password) {
+            hashedPassword = await hash(data.password, 12);
+        }
+
+        // Update user
+        const user = await prisma.user.update({
+            where: { id: userId },
+            data: {
+                firstName: data.firstName,
+                lastName: data.lastName,
+                email: data.email,
+                phone: data.phone,
+                cityCorporationCode: data.cityCorporationCode,
+                thanaId: data.thanaId,
+                ward: data.ward,
+                zone: data.zone,
+                role: data.role,
+                status: data.status,
+                ...(hashedPassword && { passwordHash: hashedPassword }),
+            },
+            select: {
+                id: true,
+                email: true,
+                phone: true,
+                firstName: true,
+                lastName: true,
+                avatar: true,
+                ward: true,
+                zone: true,
+                address: true,
+                role: true,
+                status: true,
+                emailVerified: true,
+                phoneVerified: true,
+                createdAt: true,
+                updatedAt: true,
+                lastLoginAt: true,
+                cityCorporationCode: true,
+                cityCorporation: {
+                    select: {
+                        code: true,
+                        name: true,
+                        minWard: true,
+                        maxWard: true,
+                    },
+                },
+                thanaId: true,
+                thana: {
+                    select: {
+                        id: true,
+                        name: true,
+                    },
+                },
+            },
+        });
+
+        // Get statistics
+        const statistics = await this.calculateUserStats(user.id);
+
+        return {
+            ...user,
+            statistics,
+        };
+    }
+
+    // Update user status
+    async updateUserStatus(userId: number, status: UserStatus): Promise<UserWithStats> {
+        // Check if user exists
+        const existingUser = await prisma.user.findUnique({
+            where: { id: userId },
+        });
+
+        if (!existingUser) {
+            throw new Error('User not found');
+        }
+
+        // Update status
+        const user = await prisma.user.update({
+            where: { id: userId },
+            data: { status },
+            select: {
+                id: true,
+                email: true,
+                phone: true,
+                firstName: true,
+                lastName: true,
+                avatar: true,
+                ward: true,
+                zone: true,
+                address: true,
+                role: true,
+                status: true,
+                emailVerified: true,
+                phoneVerified: true,
+                createdAt: true,
+                updatedAt: true,
+                lastLoginAt: true,
+                cityCorporationCode: true,
+                cityCorporation: {
+                    select: {
+                        code: true,
+                        name: true,
+                        minWard: true,
+                        maxWard: true,
+                    },
+                },
+                thanaId: true,
+                thana: {
+                    select: {
+                        id: true,
+                        name: true,
+                    },
+                },
+            },
+        });
+
+        // Get statistics
+        const statistics = await this.calculateUserStats(user.id);
+
+        return {
+            ...user,
+            statistics,
+        };
+    }
+
+    // Build search query
+    private buildSearchQuery(search: string): Prisma.UserWhereInput[] {
+        const searchTerm = search.toLowerCase();
+
+        return [
+            { firstName: { contains: searchTerm } },
+            { lastName: { contains: searchTerm } },
+            { email: { contains: searchTerm } },
+            { phone: { contains: searchTerm } },
+            { ward: { contains: searchTerm } },
+            { zone: { contains: searchTerm } },
+        ];
+    }
+
+    // Calculate user statistics
+    private async calculateUserStats(userId: number): Promise<UserStatistics> {
+        // Total complaints
+        const totalComplaints = await prisma.complaint.count({
+            where: { userId },
+        });
+
+        // Resolved complaints
+        const resolvedComplaints = await prisma.complaint.count({
+            where: {
+                userId,
+                status: ComplaintStatus.RESOLVED,
+            },
+        });
+
+        // Pending complaints
+        const pendingComplaints = await prisma.complaint.count({
+            where: {
+                userId,
+                status: ComplaintStatus.PENDING,
+            },
+        });
+
+        // In progress complaints
+        const inProgressComplaints = await prisma.complaint.count({
+            where: {
+                userId,
+                status: ComplaintStatus.IN_PROGRESS,
+            },
+        });
+
+        // Unresolved complaints (pending + in progress)
+        const unresolvedComplaints = pendingComplaints + inProgressComplaints;
+
+        return {
+            totalComplaints,
+            resolvedComplaints,
+            unresolvedComplaints,
+            pendingComplaints,
+            inProgressComplaints,
+        };
+    }
+}
+
+export const adminUserService = new AdminUserService();
